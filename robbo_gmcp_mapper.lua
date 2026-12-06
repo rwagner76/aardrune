@@ -3,6 +3,50 @@ local areas = {}
 local exits = {}
 local exitDirIndex = {} -- roomUID -> dir -> exit (for O(1) lookup)
 local rooms = {}
+-- Two indexes over rooms, kept in step with it (never saved; rebuilt on load):
+--   nameLower[uid]    the room's name, lowercased, so a name search does not
+--                     lowercase every room's name on every lookup (~24ms per
+--                     search on a 37k-room map)
+--   areaRoomCount[a]  how many rooms are in area a, so "does this area exist?"
+--                     is a lookup rather than a scan of every room
+local nameLower = {}
+local areaRoomCount = {}
+
+local function rebuildRoomIndexes()
+    nameLower, areaRoomCount = {}, {}
+    for uid, room in pairs(rooms) do
+        if room.name then nameLower[uid] = room.name:lower() end
+        if room.area ~= nil then
+            areaRoomCount[room.area] = (areaRoomCount[room.area] or 0) + 1
+        end
+    end
+end
+
+local function countArea(area, delta)
+    if area == nil then return end
+    local n = (areaRoomCount[area] or 0) + delta
+    areaRoomCount[area] = n > 0 and n or nil
+end
+
+-- Call after rooms[uid] is created, renamed, or moved. oldArea is the area it
+-- had before (nil for a room that is new).
+local function indexRoom(uid, oldArea)
+    local room = rooms[uid]
+    nameLower[uid] = room.name and room.name:lower() or nil
+    if oldArea == nil then
+        countArea(room.area, 1)
+    elseif oldArea ~= room.area then
+        countArea(oldArea, -1)
+        countArea(room.area, 1)
+    end
+end
+
+-- Call before rooms[uid] is removed
+local function unindexRoom(uid)
+    local room = rooms[uid]
+    if room then countArea(room.area, -1) end
+    nameLower[uid] = nil
+end
 local roomnotes = {}
 local areanotes = {}
 local initialized = false
@@ -23,9 +67,15 @@ local newexitType = nil
 local mapperPathProfile
 local nextExitID = nil -- Cached next exit ID to avoid scanning all exits
 
+-- Set by every change to the map (rooms, exits, areas, notes). The periodic and
+-- disconnect saves write only when it is set; a successful save clears it.
+-- "mapper save" always writes.
+local mapperDirty = false
+local function markDirty() mapperDirty = true end
+
 rune.hooks.on("disconnecting", function()
-   -- Save mapper data on disconnect
-   saveMapperData()
+   -- Save mapper data on disconnect, if anything changed
+   if mapperDirty then saveMapperData() end
 end)
 
 local function mapperBackupPath(index)
@@ -162,7 +212,7 @@ function showMapperDirectiveNotice(destUID)
     ColourNote("yellow", "black", string.format("Mapper Directive: Navigate to room %s (%s)", idStr, roomName))
 end
 
-function initializeMapper()
+local function initializeMapper()
     if initialized then return end
     if char.status.state == nil then
        rune.timer.after(1,function()
@@ -177,9 +227,9 @@ function initializeMapper()
     -- TBD: Not sure what to do with notes
     --createNotesWindow()
     
-    -- set a timer to save map data
-    rune.timer.every(600, function()
-        saveMapperData()
+    -- check every minute; writes only if the map changed since the last save
+    rune.timer.every(60, function()
+        if mapperDirty then saveMapperData() end
     end)
 
     lastroom = tostring(room.info.num)
@@ -288,7 +338,7 @@ end
 
 -- Generate a unique exit ID by finding the maximum existing ID and incrementing
 -- Uses a cache to avoid scanning all exits on every call
-function generateExitID()
+local function generateExitID()
     if nextExitID == nil then
         -- First use: scan once to find the current max
         local maxID = 0
@@ -339,17 +389,6 @@ function queueGowhereRooms(roomUIDs)
     end
 end
 
-function roomsInZone(zone)
-    -- Returns a list of room UIDs in the specified zone
-    local roomList = {}
-    for uid, room in pairs(rooms) do
-        if room.area == zone then
-            table.insert(roomList, uid)
-        end
-    end
-    return table.concat(roomList,'|')
-end
-
 function getRoomExits(roomUID)
     -- Returns a pipe-separated string of exit directions for a room
     -- Order: n, s, e, w, u, d, then custom directions
@@ -380,7 +419,7 @@ end
 
 
 -- Helper function to estimate distance between rooms (heuristic for A*)
-function estimateDistance(roomUID1, roomUID2)
+local function estimateDistance(roomUID1, roomUID2)
     -- A simple heuristic: if rooms are in the same area, distance is 1, otherwise it's 2
     -- You could implement a more sophisticated heuristic based on room coordinates if available
     if rooms[roomUID1] and rooms[roomUID2] and rooms[roomUID1].area == rooms[roomUID2].area then
@@ -390,31 +429,20 @@ function estimateDistance(roomUID1, roomUID2)
     end
 end
 
--- Helper function to reconstruct the path from the cameFrom map
-function reconstructPath(cameFrom, directionTaken, current)
-    local totalPath = {}
-    
-    while cameFrom[current] do
-        table.insert(totalPath, 1, directionTaken[current])
-        current = cameFrom[current]
-    end
-    
-    return totalPath
-end
-
 -- Add a function to get all handheld portal exits the player can actually use
 -- at their current effective level. Entries with no level (or level <= playerLevel)
 -- are included; higher-level-requirement portals are filtered out.
-function getHandheldPortalExits(playerLevel)
+local function getHandheldPortalExits(playerLevel)
     local portalExits = {}
-    -- Look for exits with source '*' which indicates a handheld portal / shortcut
-    for rnum, exitList in pairs(exits) do
-        if rnum == '*' then
-            for _, exit in ipairs(exitList) do
-                local reqLevel = tonumber(exit.level) or 0
-                if reqLevel <= (playerLevel or 0) then
-                    table.insert(portalExits, exit)
-                end
+    -- Handheld portals / shortcuts all live in the single exit list keyed '*'.
+    -- Read it directly rather than walking every room's exits to find it:
+    -- that scan cost ~5ms per search on a 110k-exit map.
+    local exitList = exits['*']
+    if exitList then
+        for _, exit in ipairs(exitList) do
+            local reqLevel = tonumber(exit.level) or 0
+            if reqLevel <= (playerLevel or 0) then
+                table.insert(portalExits, exit)
             end
         end
     end
@@ -438,7 +466,7 @@ function aliasExitSearch(name,line,wildcards)
 end
 
 -- Create a generic pathfinding function that accepts a goal validator
-function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
+local function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
     -- Check if start room exists
     if not rooms[startUID] then
         return nil, nil, "Starting room " .. startUID .. " does not exist"
@@ -474,24 +502,37 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
     local gScore = {}         -- Cost from start to current node
     local fScore = {}         -- Estimated total cost from start to goal through current node
     local cameFrom = {}       -- Path reconstruction map
-    local directionTaken = {} -- Direction taken to reach each room
-    local doorCommands = {}   -- Additional door commands needed before moving
+    -- The exit (or shortcut entry) used to reach each room. Direction strings,
+    -- directive annotations and door commands are derived from it only when the
+    -- path is rebuilt, rather than on every improved relaxation.
+    local via = {}
+    local viaShortcut = {}    -- true where the step to a room was a portal/recall/home
     local portalHops = {}     -- # of portal-flagged hops used to reach each room
     local recallHops = {}     -- # of recall-flagged hops used to reach each room
+    local classBest = {}      -- Lowest path cost that has already launched each
+                              -- shortcut class, keyed by (room state, remaining
+                              -- hop budgets). The dominance gate below uses it
+                              -- so the portal list is scanned once per class
+                              -- rather than once per expanded room.
 
-    -- Binary min-heap keyed by fScore[uid]. Stores room UIDs.
-    -- This replaces the previous O(n) linear scan with O(log n) extract-min / insert.
-    local openHeap = {}
-    local openMembership = {} -- uid -> true if currently in heap (O(1) membership test)
+    -- Binary min-heap of (key, uid) entries, where key is the node's fScore at
+    -- the moment it was pushed. Keys are stored with each entry, so an entry's
+    -- position never goes stale: when a node's fScore later drops it is pushed
+    -- again with the new key, and the old entry is recognised as superseded
+    -- (its key no longer matches fScore) when it reaches the top. Keeping keys
+    -- fixed is what keeps extraction in order; the previous version compared
+    -- against the live fScore, which could let a queued entry sit below a
+    -- smaller one and come out early.
+    local heapUid, heapKey = {}, {}
 
-    local function heapPush(uid)
-        openHeap[#openHeap + 1] = uid
-        openMembership[uid] = true
-        local i = #openHeap
+    local function heapPush(uid, key)
+        local i = #heapUid + 1
+        heapUid[i], heapKey[i] = uid, key
         while i > 1 do
             local parent = math.floor(i / 2)
-            if (fScore[openHeap[parent]] or math.huge) > (fScore[openHeap[i]] or math.huge) then
-                openHeap[i], openHeap[parent] = openHeap[parent], openHeap[i]
+            if heapKey[parent] > heapKey[i] then
+                heapUid[i], heapUid[parent] = heapUid[parent], heapUid[i]
+                heapKey[i], heapKey[parent] = heapKey[parent], heapKey[i]
                 i = parent
             else
                 break
@@ -500,52 +541,28 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
     end
 
     local function heapPop()
-        local n = #openHeap
+        local n = #heapUid
         if n == 0 then return nil end
-        local top = openHeap[1]
-        openMembership[top] = nil
-        if n == 1 then
-            openHeap[1] = nil
-            return top
-        end
-        openHeap[1] = openHeap[n]
-        openHeap[n] = nil
+        local topUid, topKey = heapUid[1], heapKey[1]
+        heapUid[1], heapKey[1] = heapUid[n], heapKey[n]
+        heapUid[n], heapKey[n] = nil, nil
         n = n - 1
         local i = 1
         while true do
             local l, r = i * 2, i * 2 + 1
             local smallest = i
-            if l <= n and (fScore[openHeap[l]] or math.huge) < (fScore[openHeap[smallest]] or math.huge) then
+            if l <= n and heapKey[l] < heapKey[smallest] then
                 smallest = l
             end
-            if r <= n and (fScore[openHeap[r]] or math.huge) < (fScore[openHeap[smallest]] or math.huge) then
+            if r <= n and heapKey[r] < heapKey[smallest] then
                 smallest = r
             end
-            if smallest ~= i then
-                openHeap[i], openHeap[smallest] = openHeap[smallest], openHeap[i]
-                i = smallest
-            else
-                break
-            end
+            if smallest == i then break end
+            heapUid[i], heapUid[smallest] = heapUid[smallest], heapUid[i]
+            heapKey[i], heapKey[smallest] = heapKey[smallest], heapKey[i]
+            i = smallest
         end
-        return top
-    end
-
-    -- When a node's fScore is *improved* while still in the heap, push it again.
-    -- The stale entry will be skipped via the closedSet/duplicate-check when popped.
-    local function heapDecrease(uid)
-        -- Simplest correct approach: re-push. The older copy will be ignored on pop.
-        openHeap[#openHeap + 1] = uid
-        local i = #openHeap
-        while i > 1 do
-            local parent = math.floor(i / 2)
-            if (fScore[openHeap[parent]] or math.huge) > (fScore[openHeap[i]] or math.huge) then
-                openHeap[i], openHeap[parent] = openHeap[parent], openHeap[i]
-                i = parent
-            else
-                break
-            end
-        end
+        return topUid, topKey
     end
 
     -- Get handheld portal exits that the player can use
@@ -644,7 +661,7 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
     fScore[startUID] = getHeuristicFunc(startUID)
     portalHops[startUID] = 0
     recallHops[startUID] = 0
-    heapPush(startUID)
+    heapPush(startUID, fScore[startUID])
 
     -- Profiling counters
     local iterations      = 0
@@ -653,43 +670,51 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
     local nodesExpanded   = 0
     local bailReason      = nil
 
-    -- Helper function to check if an exit is valid based on flags
-    local function isValidExit(exit, currentRoom)
+    -- Helper function to check if an exit is valid based on flags.
+    -- curRoom is rooms[currentRoom], hoisted out of the per-exit loop by the
+    -- caller so it is looked up once per expansion instead of once per exit.
+    -- The overwhelming majority of exits carry no flags at all (nil or ""),
+    -- so the four hasFlag calls below are skipped for them and the flag
+    -- string is read once rather than four times.
+    local function isValidExit(exit, curRoom)
         -- Check if the room exists
-        if not rooms[currentRoom] then
+        if not curRoom then
             return false
         end
-        
+
         -- Check level requirement
         if tonumber(exit.level) > playerLevel then
             return false
         end
 
-        -- Skip exits with disabled flag
-        if hasFlag(exit.flags, "disabled") then
-            return false
+        local flags = exit.flags
+        if flags ~= nil and flags ~= "" then
+            -- Skip exits with disabled flag
+            if hasFlag(flags, "disabled") then
+                return false
+            end
+
+            -- Skip exits with nogq flag during global quests
+            if hasFlag(flags, "nogq") and GQinProgress then
+                return false
+            end
+
+            -- Skip portal exits in noportal rooms
+            if hasFlag(flags, "portal") and curRoom.noportal == 1 then
+                return false
+            end
+
+            -- Skip recall exits in norecall rooms
+            if hasFlag(flags, "recall") and curRoom.norecall == 1 then
+                return false
+            end
         end
-        
-        -- Skip exits with nogq flag during global quests
-        if hasFlag(exit.flags, "nogq") and GQinProgress then
-            return false
-        end
-        
-        -- Skip portal exits in noportal rooms
-        if hasFlag(exit.flags, "portal") and rooms[currentRoom].noportal == 1 then
-            return false
-        end
-        
-        -- Skip recall exits in norecall rooms
-        if hasFlag(exit.flags, "recall") and rooms[currentRoom].norecall == 1 then
-            return false
-        end
-        
+
         -- Check if the destination room exists
         if not rooms[exit.touid] then
             return false
         end
-        
+
         return true
     end
 
@@ -699,12 +724,12 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
         rune.echo(string.format(
             "[pathprof] result=%s iters=%d expanded=%d exitChks=%d portChks=%d openHeap=%d time=%.3fs%s",
             tostring(result), iterations, nodesExpanded, exitChecks, portalChecks,
-            #openHeap, elapsed,
+            #heapUid, elapsed,
             bailReason and (" bail=" .. bailReason) or ""
         ))
     end
 
-    while #openHeap > 0 do
+    while #heapUid > 0 do
         iterations = iterations + 1
         if iterations > MAX_ITERATIONS then
             bailReason = "max_iterations"
@@ -720,29 +745,31 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
             end
         end
 
-        -- Pop the lowest-fScore node from the heap. Skip stale duplicates.
-        local current = heapPop()
+        -- Pop the lowest-fScore node from the heap. Skip superseded entries:
+        -- a node already closed, or an entry whose key is no longer its fScore
+        -- (a newer entry for it was pushed when its fScore dropped).
+        local current, key = heapPop()
         if current == nil then break end
-        if closedSet[current] then
-            -- stale heap entry from a previous heapDecrease push; skip
-            -- (loop continues)
+        if closedSet[current] or key ~= fScore[current] then
+            -- stale heap entry; skip (loop continues)
         else
             nodesExpanded = nodesExpanded + 1
 
             -- If we've reached a goal, reconstruct and return the path
             if isGoalFunc(current) then
-                local path = reconstructPathWithDoors(cameFrom, directionTaken, doorCommands, current)
+                local path = reconstructPathWithDoors(cameFrom, via, viaShortcut, current)
                 emitProfile("found", current)
                 return current, path, nil
             end
 
             closedSet[current] = true
+            local curRoom = rooms[current]
 
             -- Process each neighbor (exit) of the current room
             if exits[current] then
                 for _, exit in ipairs(exits[current]) do
                     exitChecks = exitChecks + 1
-                    if isValidExit(exit, current) then
+                    if isValidExit(exit, curRoom) then
                         local neighbor = exit.touid
 
                         if not closedSet[neighbor] then
@@ -753,28 +780,15 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
 
                             if not gScore[neighbor] or tentative_gScore < gScore[neighbor] then
                                 cameFrom[neighbor] = current
-                                directionTaken[neighbor] = annotateDirectiveExit(exit.dir, neighbor)
-
-                                if exit.flags and exit.flags:find("door") then
-                                    if exit.doorcommand then
-                                        doorCommands[neighbor] = exit.doorcommand
-                                    else
-                                        doorCommands[neighbor] = "open " .. exit.dir
-                                    end
-                                else
-                                    doorCommands[neighbor] = nil
-                                end
+                                via[neighbor] = exit
+                                viaShortcut[neighbor] = nil
 
                                 gScore[neighbor] = tentative_gScore
                                 fScore[neighbor] = gScore[neighbor] + getHeuristicFunc(neighbor)
                                 portalHops[neighbor] = portalHops[current] or 0
                                 recallHops[neighbor] = recallHops[current] or 0
 
-                                if openMembership[neighbor] then
-                                    heapDecrease(neighbor)
-                                else
-                                    heapPush(neighbor)
-                                end
+                                heapPush(neighbor, fScore[neighbor])
                             end
                         end
                     end
@@ -784,15 +798,28 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
             -- Portal / recall / home shortcuts. See notes above for flag rules.
             -- Hop budgets are tracked separately per kind so a recall-flagged
             -- shortcut and a handheld portal can be chained in the same path.
-            if rooms[current] then
+            if curRoom then
                 local curPortalHops = portalHops[current] or 0
                 local curRecallHops = recallHops[current] or 0
                 local canPortal = curPortalHops < MAX_PORTAL_HOPS
                 local canRecall = curRecallHops < MAX_RECALL_HOPS
 
-                -- If neither budget remaining, skip injection entirely.
-                if canPortal or canRecall then
-                    local portalsToConsider = portalsByState[portalStateKey(rooms[current])]
+                -- Dominance gate. Which shortcuts are usable from a room depends
+                -- only on its (noportal, norecall) state plus the two remaining
+                -- hop budgets, and every shortcut costs the same 1.5 from any
+                -- room. So once a node of a given class has been expanded at
+                -- path cost g, a later node of the same class costing >= g can
+                -- only offer each destination a cost >= the one already
+                -- recorded for it, and can never strictly improve a gScore.
+                -- Skipping those re-scans is exact in any expansion order, and
+                -- turns roughly a million portal checks per search into a few
+                -- hundred (measured across test sets: ~1.1-1.6M -> ~250-340).
+                local stateKey = portalStateKey(curRoom)
+                local classKey = stateKey * 4 + (canPortal and 2 or 0) + (canRecall and 1 or 0)
+                local curG = gScore[current]
+                if (canPortal or canRecall) and curG < (classBest[classKey] or math.huge) then
+                    classBest[classKey] = curG
+                    local portalsToConsider = portalsByState[stateKey]
 
                     for _, entry in ipairs(portalsToConsider) do
                         portalChecks = portalChecks + 1
@@ -817,8 +844,8 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
                                 local tentative_gScore = gScore[current] + 1.5
                                 if not gScore[neighbor] or tentative_gScore < gScore[neighbor] then
                                     cameFrom[neighbor] = current
-                                    directionTaken[neighbor] = annotateDirectiveExit(portalExit.dir, neighbor)
-                                    doorCommands[neighbor] = nil
+                                    via[neighbor] = portalExit
+                                    viaShortcut[neighbor] = true
 
                                     gScore[neighbor] = tentative_gScore
                                     fScore[neighbor] = gScore[neighbor] + getHeuristicFunc(neighbor)
@@ -832,11 +859,7 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
                                         recallHops[neighbor] = curRecallHops
                                     end
 
-                                    if openMembership[neighbor] then
-                                        heapDecrease(neighbor)
-                                    else
-                                        heapPush(neighbor)
-                                    end
+                                    heapPush(neighbor, fScore[neighbor])
                                 end
                             end
                         end
@@ -854,7 +877,7 @@ function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
 end
 
 -- Now replace findPath with a version that uses findPathGeneric
-function findPath(startUID, destUID, playerLevel)
+local function findPath(startUID, destUID, playerLevel)
     -- Validate destination room
     if not rooms[destUID] then
         return nil, "Destination room " .. destUID .. " does not exist"
@@ -879,7 +902,7 @@ end
 
 -- Find a path from startUID to whichever of destUIDs is reachable / closest.
 -- Returns: matchedUID, path, error
-function findPathToAny(startUID, destUIDs, playerLevel)
+local function findPathToAny(startUID, destUIDs, playerLevel)
     if not destUIDs or #destUIDs == 0 then
         return nil, nil, "No destination candidates provided"
     end
@@ -903,15 +926,25 @@ function findPathToAny(startUID, destUIDs, playerLevel)
     end
 
     -- Heuristic: minimum estimated distance to any candidate (admissible
-    -- since real distance to the chosen goal is >= min over all goals)
+    -- since real distance to the chosen goal is >= min over all goals).
+    -- estimateDistance only ever returns 1 (same area) or 2 (not), so the
+    -- minimum across all candidates is 1 when this room shares an area with
+    -- any of them and 2 otherwise. Precomputing the candidates' areas makes
+    -- that an O(1) lookup returning identical values, instead of an
+    -- O(#candidates) scan on every improved relaxation - which is what made
+    -- a name search with many matches cost seconds.
+    -- false is the key for a nil area, so two rooms that both lack an area
+    -- still compare equal here, as they did inside estimateDistance.
+    local destAreas = {}
+    for _, dUID in ipairs(validDests) do
+        local dArea = rooms[dUID].area
+        destAreas[dArea == nil and false or dArea] = true
+    end
     local function getHeuristicFunc(roomUID)
-        local best = math.huge
-        for _, dUID in ipairs(validDests) do
-            local d = estimateDistance(roomUID, dUID)
-            if d and d < best then best = d end
-        end
-        if best == math.huge then return 0 end
-        return best
+        local r = rooms[roomUID]
+        if not r then return 2 end
+        local area = r.area
+        return destAreas[area == nil and false or area] and 1 or 2
     end
 
     local matched, path, err = findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
@@ -919,35 +952,26 @@ function findPathToAny(startUID, destUIDs, playerLevel)
 end
 
 -- Replace findNearestInArea with a version that uses findPathGeneric
-function findNearestInArea(startUID, destArea, playerLevel)
-    -- Check if destination area exists and has rooms
-    local areaRooms = {}
-    for uid, room in pairs(rooms) do
-        if room.area == destArea then
-            table.insert(areaRooms, tostring(uid))
-        end
-    end
-    
-    if #areaRooms == 0 then
+local function findNearestInArea(startUID, destArea, playerLevel)
+    -- Check if destination area exists and has rooms (a count kept by the
+    -- room indexes, not a scan of every room)
+    if (areaRoomCount[destArea] or 0) == 0 then
         return nil, nil, "Destination area '" .. destArea .. "' does not exist or has no rooms"
     end
-    
+
     -- Create the goal function to check if we've reached any room in the target area
     local function isGoalFunc(roomUID)
         return rooms[roomUID] and rooms[roomUID].area == destArea
     end
-    
-    -- Create the heuristic function for A*
+
+    -- Create the heuristic function for A*. Every room of destArea yields the
+    -- same estimate, so the minimum over them is 1 when this room is in
+    -- destArea too and 2 otherwise. That is an O(1) test returning identical
+    -- values, instead of rescanning the area's rooms (up to thousands) on
+    -- every improved relaxation.
     local function getHeuristicFunc(roomUID)
-        -- Calculate minimum heuristic to any target room
-        local minH = math.huge
-        for _, targetUID in ipairs(areaRooms) do
-            local h = estimateDistance(roomUID, targetUID)
-            if h < minH then
-                minH = h
-            end
-        end
-        return minH
+        local r = rooms[roomUID]
+        return (r and r.area == destArea) and 1 or 2
     end
     
     -- Call the generic pathfinding function
@@ -958,27 +982,29 @@ end
 
 -- Helper function to reconstruct the path including door commands
 -- Fix the reconstructPathWithDoors function to put door commands before movement
-function reconstructPathWithDoors(cameFrom, directionTaken, doorCommands, current)
-    local totalPath = {}
-    
+function reconstructPathWithDoors(cameFrom, via, viaShortcut, current)
+    -- Walk back from the goal collecting steps, then reverse once. Within a
+    -- step the door command goes before the movement (so, in the reversed
+    -- list, the movement is appended first and the door after it).
+    local reversed = {}
     while cameFrom[current] do
-        -- First add movement direction
-        table.insert(totalPath, 1, directionTaken[current])
-        
-        -- Then insert door command before the movement if needed
-        -- Door commands should be placed BEFORE the movement, not after
-        if doorCommands[current] then
-            table.insert(totalPath, 1, doorCommands[current])
+        local exit = via[current]
+        reversed[#reversed + 1] = annotateDirectiveExit(exit.dir, current)
+        if not viaShortcut[current] and exit.flags and exit.flags:find("door") then
+            reversed[#reversed + 1] = exit.doorcommand or ("open " .. exit.dir)
         end
-        
         current = cameFrom[current]
     end
-    
+
+    local totalPath = {}
+    for i = #reversed, 1, -1 do
+        totalPath[#totalPath + 1] = reversed[i]
+    end
     return totalPath
 end
 
 
-function searchRoomsByName(roomName,area)
+local function searchRoomsByName(roomName,area)
     -- Search for rooms by name, with optional area filter
     -- Usage example:
     -- local results = searchRoomsByName("forest", "forestArea")
@@ -1031,33 +1057,14 @@ function aliasMapperFindRoom(name, line, wildcards)
     end
 end
 
-function findFirstMatchingRoom(searchstr, area, currentRoomUID)
-    -- Find the first room where the name contains the search string (not case-sensitive)
-    -- Optionally filter by area
-    -- Optionally exclude the current room from results
-    -- Usage example:
-    -- local room = findFirstMatchingRoom("forest", "forestArea", "12345") -- Exclude room 12345
-    
-    for uid, room in pairs(rooms) do
-        -- Skip the current room if specified
-        if uid ~= currentRoomUID then
-            if room.name:lower():find(searchstr:lower()) then
-                if area == nil or room.area == area then
-                    return uid
-                end
-            end
-        end
-    end
-    return nil -- No matching room found
-end
-
-function findAllMatchingRooms(searchstr, area, currentRoomUID)
+local function findAllMatchingRooms(searchstr, area, currentRoomUID)
     -- Return a list of all room UIDs whose name contains searchstr (case-insensitive).
     -- Optionally filter by area, optionally exclude the current room.
     local results = {}
     local needle = searchstr:lower()
     for uid, room in pairs(rooms) do
-        if uid ~= currentRoomUID and room.name and room.name:lower():find(needle, 1, true) then
+        local lname = nameLower[uid]
+        if uid ~= currentRoomUID and lname and lname:find(needle, 1, true) then
             if area == nil or room.area == area then
                 table.insert(results, uid)
             end
@@ -1066,7 +1073,7 @@ function findAllMatchingRooms(searchstr, area, currentRoomUID)
     return results
 end
 
-function findFirstMatchingArea(searchstr)
+local function findFirstMatchingArea(searchstr)
     rune.dbg("Searching for first matching area with search string: " .. searchstr or "")
     -- Find the first area where the name contains the search string (not case-sensitive)
     -- It will attempt to match the UID (keyword) first.
@@ -1135,15 +1142,7 @@ function findRoomExact(searchstr, area, currentRoomUID, level)
     end
 end
 
-function getRoomArea(roomUID)
-    -- Get the area of a room by its UID
-    if not rooms[roomUID] then
-        return nil -- "Room " .. roomUID .. " does not exist"
-    end
-    return rooms[roomUID].area
-end
-
-function constructSpeedwalk(directions)
+local function constructSpeedwalk(directions)
     if not directions or #directions == 0 then
         return ""
     end
@@ -1457,6 +1456,7 @@ function aliasAreaUpdate(name, line, wildcards)
     end
     if action == "name" then
         areas[areaUID].name = arguments
+        markDirty()
         rune.echo("Area " .. areaUID .. " name updated to: " .. arguments)
     end
 end
@@ -1684,15 +1684,6 @@ function getRoomDetails(roomUID)
     return room.name,room.area,room.flags or nil
 end
 
-function getAreaName(areaUID)
-    -- Get the name of an area by its UID
-    if not areas[areaUID] then
-        return nil
-    end
-    
-    return areas[areaUID].name
-end
-
 function getAreaInfo(areaUID)
     if not areas[areaUID] then
         return nil
@@ -1705,16 +1696,7 @@ function getAreaInfo(areaUID)
     }
 end
 
-function getAllAreaKeywords()
-    local keywords = {}
-    for keyword in pairs(areas) do
-        table.insert(keywords, keyword)
-    end
-    table.sort(keywords)
-    return keywords
-end
-
-function getExitRoom(exitID)
+local function getExitRoom(exitID)
     -- Get the room UID for an exit by its ID
     -- first check if the exit is in the current room before scanning all the exits
     exitID = tonumber(exitID)
@@ -1739,56 +1721,7 @@ function getExitRoom(exitID)
     return nil, "Exit " .. exitID .. " does not exist"
 end
 
-function getExits(roomUID)
-    -- Get a list of the directions for all exits in a room, return them as a pipe-delimited string
-    if not roomUID or roomUID == "" then
-        return nil, "Room UID cannot be empty"
-    end
-    if not exits[roomUID] then
-        return nil, "No exits found for room " .. roomUID
-    end
-    
-    -- Define the standard exit direction order
-    local standardOrder = {"n", "s", "e", "w", "u", "d"}
-    local standardExits = {}
-    local customExits = {}
-    
-    -- Separate standard exits from custom exits
-    for _, exit in ipairs(exits[roomUID]) do
-        local isStandard = false
-        for _, stdDir in ipairs(standardOrder) do
-            if exit.dir == stdDir then
-                standardExits[exit.dir] = true
-                isStandard = true
-                break
-            end
-        end
-        if not isStandard then
-            table.insert(customExits, exit.dir)
-        end
-    end
-    
-    -- Build the sorted exit list
-    local exitList = {}
-    
-    -- Add standard exits in defined order
-    for _, dir in ipairs(standardOrder) do
-        if standardExits[dir] then
-            table.insert(exitList, dir)
-        end
-    end
-    
-    -- Add custom exits (they remain in their original order)
-    for _, dir in ipairs(customExits) do
-        table.insert(exitList, dir)
-    end
-    
-    exitList = table.concat(exitList, "|")
-    rune.dbg("Exits for room " .. roomUID .. ": " .. exitList)
-    return exitList
-end
-
-function setExitDoorCommand(roomUID, exitID, command)
+local function setExitDoorCommand(roomUID, exitID, command)
     -- Validate parameters
     if not roomUID or roomUID == "" then
         return false, "Room UID cannot be empty"
@@ -1819,6 +1752,7 @@ function setExitDoorCommand(roomUID, exitID, command)
             -- Found the exit, update its doorcommand
             local oldCommand = exit.doorcommand
             exit.doorcommand = newCommand
+            markDirty()
             exitFound = true
             rooms[roomUID].changed = true -- Mark the room as changed
             return true, "Exit ID " .. exitID .. " doorcommand changed from '" .. (oldCommand or "nil") .. "' to '" .. (newCommand or "nil") .. "'"
@@ -1830,7 +1764,7 @@ function setExitDoorCommand(roomUID, exitID, command)
     end
 end
 
-function deleteExit(roomUID, exitID)
+local function deleteExit(roomUID, exitID)
     -- Validate parameters
     if not roomUID or roomUID == "" then
         return false, "Room UID cannot be empty"
@@ -1851,6 +1785,7 @@ function deleteExit(roomUID, exitID)
         if exit.id == exitID then
             -- Found the exit, remove it from the table and index
             table.remove(exits[roomUID], i)
+            markDirty()
             if exitDirIndex[roomUID] and exit.dir then
                 exitDirIndex[roomUID][exit.dir] = nil
             end
@@ -1861,7 +1796,7 @@ function deleteExit(roomUID, exitID)
     return false, "Exit with ID " .. exitID .. " not found in room " .. roomUID
 end
 
-function setExitLevel(roomUID, exitID, level)
+local function setExitLevel(roomUID, exitID, level)
     -- Validate parameters
     if not roomUID or roomUID == "" then
         return false, "Room UID cannot be empty"
@@ -1900,6 +1835,7 @@ function setExitLevel(roomUID, exitID, level)
             -- Found the exit, update its level
             local oldLevel = exit.level or 0
             exit.level = newLevel
+            markDirty()
             exitFound = true
             rooms[roomUID].changed = true -- Mark the room as changed
             return true, "Exit ID " .. exitID .. " level changed from " .. oldLevel .. " to " .. newLevel
@@ -1911,7 +1847,7 @@ function setExitLevel(roomUID, exitID, level)
     end
 end
 
-function toggleExitFlag(roomUID, exitID, flag)
+local function toggleExitFlag(roomUID, exitID, flag)
     -- Validate parameters
     if not roomUID or roomUID == "" then
         return false, "Room UID cannot be empty"
@@ -2008,6 +1944,7 @@ function toggleExitFlag(roomUID, exitID, flag)
     
     -- Update the exit flags
     targetExit.flags = newFlags
+    markDirty()
     rooms[roomUID].changed = true -- Mark the room as changed
     return true, "Exit ID " .. exitID .. " flag '" .. flag .. "' " .. (flagSet and "removed" or "added") .. ". New flags: " .. (newFlags or "none")
 end
@@ -2102,7 +2039,9 @@ function updateRoomGMCP(roomUID, roomName, roomArea, roomExits)
     -- Temporary cleanup code
     if rooms["-1"] then 
         rune.echo("GMCP Mapper: Removing invalid room UID '-1'")
+        unindexRoom("-1")
         rooms["-1"] = nil -- Remove the invalid room
+        markDirty()
     end
 
     if roomUID == "-1" then return end -- Ignore invalid room UID
@@ -2110,6 +2049,7 @@ function updateRoomGMCP(roomUID, roomName, roomArea, roomExits)
     if not areas[roomArea] then
         rune.echo("GMCP Mapper: Adding new area: " .. roomArea)
         areas[roomArea] = {name = roomArea}
+        markDirty()
         -- Area metadata is persisted by saveMapperData()
     end
     
@@ -2125,14 +2065,17 @@ function updateRoomGMCP(roomUID, roomName, roomArea, roomExits)
             area = roomArea,
             changed = true
         }
+        indexRoom(roomUID, nil)
         roomChanged = true
     else
         -- Room exists, check if it needs updating
         if rooms[roomUID].name ~= roomName or rooms[roomUID].area ~= roomArea then
             rune.echo("GMCP Mapper: Updating room: " .. roomUID)
+            local oldArea = rooms[roomUID].area
             rooms[roomUID].name = roomName
             rooms[roomUID].area = roomArea
             rooms[roomUID].changed = true
+            indexRoom(roomUID, oldArea)
             roomChanged = true
         end
     end
@@ -2181,7 +2124,10 @@ function updateRoomGMCP(roomUID, roomName, roomArea, roomExits)
         end
     end    
     -- If changes were made, mark room data as dirty for saveMapperData()
-    if roomChanged then rooms[roomUID].changed = true end
+    if roomChanged then
+        rooms[roomUID].changed = true
+        markDirty()
+    end
 end
 
 function setRoomNoRecall(name, line, wildcards)
@@ -2196,6 +2142,7 @@ function setRoomNoRecall(name, line, wildcards)
     -- Add the flag if needed
     if rooms[roomUID].norecall == nil or rooms[roomUID].norecall == 0 then
        rooms[roomUID].norecall = 1
+       markDirty()
        rune.echo("Added 'norecall' flag to room " .. roomUID)
        rooms[roomUID].changed = true -- Mark the room as changed
     end
@@ -2213,6 +2160,7 @@ function setRoomNoPortal(name, line, wildcards)
     -- Add the flag if needed
     if rooms[roomUID].noportal == nil or rooms[roomUID].noportal == 0 then
        rooms[roomUID].noportal = 1
+       markDirty()
        rune.echo("Added 'noportal' flag to room " .. roomUID)
        rooms[roomUID].changed = true -- Mark the room as changed
     end
@@ -2318,7 +2266,9 @@ function aliasMapperRoomDelete(name, line, wildcards)
     end
 
     local deletedName = rooms[roomUID].name or "Unknown"
+    unindexRoom(roomUID)
     rooms[roomUID] = nil
+    markDirty()
 
     rune.echo(string.format("Deleted room %s (%s).", roomUID, deletedName))
     rune.echo(string.format("Removed %d outgoing exits and %d incoming exits.", removedFromCount, removedToCount))
@@ -2500,9 +2450,7 @@ function saveMapperData()
         roomnotes = roomnotes,
         timestamp = os.time()
     }
-    mapperShiftBackups()
-    
-    -- Serialize the data
+    -- Serialize first: backups rotate only once there is something to write
     local serialized
     local success, err = pcall(function()
         serialized = cbor.encode(dataToSave)
@@ -2513,6 +2461,8 @@ function saveMapperData()
         rune.echo("Error serializing mapper data: " .. (err or "unknown error"))
         return false
     end
+
+    mapperShiftBackups()
     
     -- Open file for writing in binary mode
     local file, err = io.open(mapperdbpath, "wb")
@@ -2524,6 +2474,7 @@ function saveMapperData()
     -- Write to file and close
     file:write(serialized)
     file:close()
+    mapperDirty = false
     
     -- Calculate statistics for feedback
     local roomCount = 0
@@ -2572,7 +2523,9 @@ function loadMapperData()
                 roomnotes = backupData.roomnotes
                 mapperDataValid = true
                 rebuildExitDirIndex()
+                rebuildRoomIndexes()
                 nextExitID = nil -- Reset cache so it rebuilds on first use
+                mapperDirty = true -- the primary file is damaged: write the restored data out
                 rune.echo(acs("@RWarning: restored mapper data from backup " .. tostring(i) .. ".@w"))
                 initialized = true
                 return true
@@ -2589,6 +2542,7 @@ function loadMapperData()
     roomnotes = data.roomnotes
     mapperDataValid = true
     rebuildExitDirIndex()
+    rebuildRoomIndexes()
     nextExitID = nil -- Reset cache so it rebuilds on first use
         
     -- Calculate statistics for feedback
@@ -2634,10 +2588,12 @@ function aliasRoomNote(name, line, wildcards)
     if noteText == "clear" then
         -- Clear the note for this room
         roomnotes[roomUID] = nil
+        markDirty()
         rune.echo("Cleared note for room " .. roomUID)
         return
     end
     roomnotes[roomUID] = noteText
+    markDirty()
     rune.echo("Added note for room " .. roomUID .. ".")
 end
 
@@ -2663,6 +2619,7 @@ function aliasAreaNote(name,line,wildcards)
     if noteText == "clear" then
         -- Clear all notes for this area
         areanotes[areaUID] = nil
+        markDirty()
         rune.echo("Cleared all notes for area " .. areaUID)
         return
     end
@@ -2671,6 +2628,7 @@ function aliasAreaNote(name,line,wildcards)
         areanotes[areaUID] = {}
     end
     table.insert(areanotes[areaUID], noteText)
+    markDirty()
     rune.echo("Added note to area " .. areaUID .. ". Total notes: " .. #areanotes[areaUID])
 end
 
@@ -2766,6 +2724,7 @@ function aliasMapperCreateExit(name, line, wildcards)
     -- Add the exit
     table.insert(exits[sourceUID], newExit)
     exitDirIndex[sourceUID][direction] = newExit
+    markDirty()
 
     -- Mark the source room as changed
     if not rooms[sourceUID].changed then
@@ -2827,6 +2786,7 @@ function createCustomExit()
 
     table.insert(exits[newexitSource], newExit)
     exitDirIndex[newexitSource][newexitCommand] = newExit
+    markDirty()
 
     -- Mark the source room as changed
     rooms[newexitSource].changed = true
@@ -2881,6 +2841,7 @@ function triggerAreasKeywords(name, line, wildcards)
     areas[areaDetails.keyword].levelMin = areaDetails.levelMin
     areas[areaDetails.keyword].levelMax = areaDetails.levelMax
     areas[areaDetails.keyword].lock = areaDetails.lock or nil
+    markDirty()
     rune.dbg("Area updated: " .. areaDetails.name .. " (" .. areaDetails.keyword .. ")")
 end
 
