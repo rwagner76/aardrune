@@ -1333,6 +1333,7 @@ function triggerCampaignCheckEnd(name, line, wildcards)
 
     if #cpmobs > 0 then
         setActivity("cp", true)
+        if layout then layout.setPane("right", "cpmobs") end
     end
 
     displayCPMobTable()
@@ -1354,6 +1355,7 @@ function triggerGQCheckEnd(name, line, wildcards)
 
     if #gqmobs > 0 then
         setActivity("gq", true)
+        if layout then layout.setPane("right", "gqmobs") end
     end
 
     displayGQMobTable()
@@ -2456,7 +2458,7 @@ if not initialized then initializeMobDBPlugin() end
 rune.pane.create("gqmobs")
 rune.pane.create("cpmobs")
 rune.alias.exact("tgq", function()
-   layout.setPane("middle", "gqmobs")
+   layout.setPane("right", "gqmobs")
 end)
 
 require("aardrune/triggers/mobdb_triggers")
@@ -2464,5 +2466,5 @@ require("aardrune/aliases/mobdb_aliases")
 
 
 rune.alias.exact("tcp", function()
-   layout.setPane("middle", "cpmobs")
+   layout.setPane("right", "cpmobs")
 end)

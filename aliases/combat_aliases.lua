@@ -38,6 +38,14 @@ rune.alias.regex("^killcommand (.+)$", function(matches, ctx)
     setKillCommand("alias_set_kill_command", ctx.line, matches)
 end, {name = "alias_set_kill_command", priority = 100})
 
+rune.alias.regex("^areaattack (.+)$", function(matches, ctx)
+    setAreaAttack("alias_set_area_attack", ctx.line, matches)
+end, {name = "alias_set_area_attack", priority = 100})
+
+rune.alias.regex("^aa$", function(matches, ctx)
+    doAreaAttack("alias_do_area_attack", ctx.line, matches)
+end, {name = "alias_do_area_attack", priority = 100})
+
 rune.alias.regex("^look$", function(matches, ctx)
     aliasLook("alias_look", ctx.line, matches)
 end, {name = "alias_look", priority = 100})

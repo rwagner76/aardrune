@@ -8,6 +8,7 @@ preferredAlignment = rune.store.get("combat_preferred_alignment") or "neutral"
 killallLowerLevel = rune.store.get("combat_killall_lowerlevel") or 5
 killallHigherLevel = rune.store.get("combat_kalower") or 15
 killcommand = rune.store.get("combat_killcommand") or "kill"
+areaattack = rune.store.get("combat_areaattack")
 mobdied = true
 backstabbin = false
 midround = rune.store.get("combat_midround") or false
@@ -34,6 +35,10 @@ function aliasCombatHelp(name, line, wildcards)
     rune.echo("  attackskill <skill>   (long form)")
     rune.echo("  as                  - Execute the currently set attack skill")
     rune.echo("  killcommand <cmd>   - Set the kill command (default: 'kill')")
+    rune.echo("  areaattack <cmd>    - Set the area attack command (e.g. 'cast ultrablast')")
+    rune.echo("")
+    rune.echo("Area Attack:")
+    rune.echo("  aa                  - Use the currently set area attack")
     rune.echo("")
     rune.echo("Misc:")
     rune.echo("  look                - Look (clears mob room cache and kill queue)")
@@ -70,7 +75,10 @@ end)
 rune.gmcp.on("char.status", function(data)
    if tostring(char.status.state) ~= "8" then
        local t = rune.timer.get("midround_timer")
-       if t ~= nil then t:remove() end
+       if t ~= nil then
+          t:remove()
+          rune.echo(acs("@DCombat: Midround attack timer stopped.@w"))
+       end
    end
 end)
 
@@ -131,10 +139,10 @@ function killAll(name,line,wildcards)
     if #killqueue > 0 and charState() == "READY" then
         local mobkw = table.remove(killqueue, 1)
         --BroadcastPlugin(2,table.concat(killqueue, "|")) -- Broadcast the kill queue
-        rune.dbg("Killing the first mob in the queue, keywords: " .. mobkw)
+        rune.echo(acs("@DKillAll: Attacking '" .. mobkw .. "', " .. #killqueue .. " mobs remaining.@w"))
         rune.send_raw(killcommand.." '".. mobkw .. "'")
     else
-        rune.echo("No mobs in the room match the criteria for killing.")
+        rune.echo(acs("@DKillAll: No mobs in the room match the criteria for killing.@w"))
     end
     mobsinRoom = {}
 end
@@ -251,6 +259,8 @@ function doAttackSkill(name, line, wildcards)
        rune.timer.every(2.5,function()
           rune.send_raw(attackskill)
        end, {name = "midround_timer"})
+       rune.echo(acs("@DCombat: Midround attack timer started.@w"))
+       if updateStatusWindow then updateStatusWindow() end
     end
 end
 
@@ -271,6 +281,27 @@ function setKillCommand(name, line, wildcards)
     killcommand = newCommand
     rune.echo("COMBAT: Kill command set to: " .. killcommand)
 end 
+
+function setAreaAttack(name, line, wildcards)
+    -- Set the command used for area attacks (may contain spaces, e.g. 'cast ultrablast')
+    local newCommand = wildcards[1]
+    if newCommand == nil or newCommand == "" then
+        rune.echo("Invalid area attack specified. Usage: areaattack <command>  (e.g. areaattack cast ultrablast)")
+        return
+    end
+    rune.store.set("combat_areaattack", newCommand)
+    areaattack = newCommand
+    rune.echo("COMBAT: Area attack set to: " .. areaattack)
+end
+
+function doAreaAttack(name, line, wildcards)
+    -- Execute the currently defined area attack
+    if areaattack == nil or areaattack == "" then
+        rune.echo("No area attack defined. Set one with: areaattack <command>  (e.g. areaattack cast ultrablast)")
+        return
+    end
+    rune.send_raw(areaattack)
+end
 
 function aliasCombatStab(name, line, wildcards)
     -- We'll enable a trigger to fire on battle prompts. If mob died since last one, we'll stab.

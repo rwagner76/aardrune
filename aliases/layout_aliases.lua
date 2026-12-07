@@ -27,11 +27,11 @@ rune.alias.exact("tchat", function()
 end)
 
 rune.alias.exact("tgq", function()
-    if layout then layout.setPane("middle", "gqmobs") end
+    if layout then layout.setPane("right", "gqmobs") end
 end)
 
 rune.alias.exact("tcp", function()
-    if layout then layout.setPane("middle", "cpmobs") end
+    if layout then layout.setPane("right", "cpmobs") end
 end)
 
 -- Force a specific layout mode (for testing)
