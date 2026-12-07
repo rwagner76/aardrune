@@ -71,7 +71,9 @@ local nextExitID = nil -- Cached next exit ID to avoid scanning all exits
 -- disconnect saves write only when it is set; a successful save clears it.
 -- "mapper save" always writes.
 local mapperDirty = false
-local function markDirty() mapperDirty = true end
+-- Bumped on every topology or map change; invalidates the ALT landmark tables.
+local altMapVersion = 0
+local function markDirty() mapperDirty = true; altMapVersion = altMapVersion + 1 end
 
 rune.hooks.on("disconnecting", function()
    -- Save mapper data on disconnect, if anything changed
@@ -876,6 +878,165 @@ local function findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLev
     return nil, nil, "No path found from " .. startUID
 end
 
+-- ALT (landmark) heuristic for findPath.
+-- Landmark distances are computed once per map version on a superset of the
+-- search graph: every exit costs 1, every portal/recall shortcut costs 1.5,
+-- and level, GQ, disabled and hop-budget filters are ignored. Filters only
+-- lengthen real paths, so these distances are lower bounds and the heuristic
+-- stays admissible and consistent. Portals can be used from any room, so their
+-- contribution is handled in one relaxation step rather than per room.
+local ALT_LANDMARK_COUNT = 8
+local altTables = nil
+
+local function altDijkstra(sources, reverse, revAdj, fwdAdj, portalSet)
+    local dist, settled = {}, {}
+    local hU, hK, n = {}, {}, 0
+    local function push(u, k)
+        n = n + 1
+        local i = n
+        hU[i], hK[i] = u, k
+        while i > 1 do
+            local p = math.floor(i / 2)
+            if hK[p] <= hK[i] then break end
+            hU[p], hU[i] = hU[i], hU[p]
+            hK[p], hK[i] = hK[i], hK[p]
+            i = p
+        end
+    end
+    local function pop()
+        local u, k = hU[1], hK[1]
+        hU[1], hK[1] = hU[n], hK[n]
+        hU[n], hK[n] = nil, nil
+        n = n - 1
+        local i = 1
+        while true do
+            local l, r, s = 2 * i, 2 * i + 1, i
+            if l <= n and hK[l] < hK[s] then s = l end
+            if r <= n and hK[r] < hK[s] then s = r end
+            if s == i then break end
+            hU[s], hU[i] = hU[i], hU[s]
+            hK[s], hK[i] = hK[i], hK[s]
+            i = s
+        end
+        return u, k
+    end
+    local function relax(u, d)
+        local cur = dist[u]
+        if cur == nil or d < cur then
+            dist[u] = d
+            push(u, d)
+        end
+    end
+    for _, s in ipairs(sources) do relax(s[1], s[2]) end
+    local portalDone = false
+    while n > 0 do
+        local u, k = pop()
+        if not settled[u] and k == dist[u] then
+            settled[u] = true
+            if reverse then
+                local ra = revAdj[u]
+                if ra then for _, m in ipairs(ra) do relax(m, k + 1) end end
+                if not portalDone and portalSet[u] then
+                    portalDone = true
+                    for r in pairs(rooms) do relax(r, k + 1.5) end
+                end
+            else
+                local fa = fwdAdj[u]
+                if fa then for _, m in ipairs(fa) do relax(m, k + 1) end end
+            end
+        end
+    end
+    return dist
+end
+
+local function altBuild()
+    local fwdAdj, revAdj, portalSet, portalAll = {}, {}, {}, {}
+    for uid, list in pairs(exits) do
+        if uid ~= "*" and rooms[uid] then
+            for _, e in ipairs(list) do
+                local t = e.touid
+                if t and rooms[t] then
+                    local fa = fwdAdj[uid]
+                    if not fa then fa = {}; fwdAdj[uid] = fa end
+                    fa[#fa + 1] = t
+                    local ra = revAdj[t]
+                    if not ra then ra = {}; revAdj[t] = ra end
+                    ra[#ra + 1] = uid
+                end
+            end
+        end
+    end
+    for _, p in ipairs(exits["*"] or {}) do
+        local t = p.touid
+        if t and rooms[t] and not portalSet[t] then
+            portalSet[t] = true
+            portalAll[#portalAll + 1] = { t, 1.5 }
+        end
+    end
+
+    local landmarks = {}
+    local function addLandmark(u)
+        if #landmarks >= ALT_LANDMARK_COUNT or not rooms[u] then return end
+        for _, x in ipairs(landmarks) do
+            if x == u then return end
+        end
+        landmarks[#landmarks + 1] = u
+    end
+    addLandmark("44714")
+    for _, s in ipairs(portalAll) do addLandmark(s[1]) end
+
+    local F, B = {}, {}
+    for i, L in ipairs(landmarks) do
+        local src = { { L, 0 } }
+        for _, s in ipairs(portalAll) do src[#src + 1] = s end
+        F[i] = altDijkstra(src, false, revAdj, fwdAdj, portalSet)
+        B[i] = altDijkstra({ { L, 0 } }, true, revAdj, fwdAdj, portalSet)
+    end
+    altTables = { version = altMapVersion, F = F, B = B, K = #landmarks }
+end
+
+-- Returns a heuristic for reaching any room in goals (a non-empty list of UIDs).
+-- Rebuilds the tables if the map has changed since they were last built.
+-- With several goals the forward term uses the nearest goal and the backward
+-- term the farthest, so the bound holds for whichever goal is reached. A
+-- backward term is skipped if any goal cannot reach a landmark.
+local function altHeuristicFor(goals)
+    if not altTables or altTables.version ~= altMapVersion then altBuild() end
+    local F, B, K = altTables.F, altTables.B, altTables.K
+    local minF, maxB = {}, {}
+    for i = 1, K do
+        local lo, hi, hiOk = nil, nil, true
+        for _, g in ipairs(goals) do
+            local fg = F[i][g]
+            if fg and (lo == nil or fg < lo) then lo = fg end
+            local bg = B[i][g]
+            if bg == nil then
+                hiOk = false
+            elseif hi == nil or bg > hi then
+                hi = bg
+            end
+        end
+        minF[i] = lo
+        maxB[i] = hiOk and hi or nil
+    end
+    return function(n)
+        local h = 0
+        for i = 1, K do
+            local fn = F[i][n]
+            if fn and minF[i] then
+                local v = minF[i] - fn
+                if v > h then h = v end
+            end
+            local bn = B[i][n]
+            if bn and maxB[i] then
+                local v = bn - maxB[i]
+                if v > h then h = v end
+            end
+        end
+        return h
+    end
+end
+
 -- Now replace findPath with a version that uses findPathGeneric
 local function findPath(startUID, destUID, playerLevel)
     -- Validate destination room
@@ -890,9 +1051,7 @@ local function findPath(startUID, destUID, playerLevel)
     end
     
     -- Create the heuristic function for A*
-    local function getHeuristicFunc(roomUID)
-        return estimateDistance(roomUID, destUID)
-    end
+    local getHeuristicFunc = altHeuristicFor({ destUID })
     
     -- Call the generic pathfinding function
     local _, path, error = findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
@@ -925,27 +1084,7 @@ local function findPathToAny(startUID, destUIDs, playerLevel)
         return destSet[roomUID] == true
     end
 
-    -- Heuristic: minimum estimated distance to any candidate (admissible
-    -- since real distance to the chosen goal is >= min over all goals).
-    -- estimateDistance only ever returns 1 (same area) or 2 (not), so the
-    -- minimum across all candidates is 1 when this room shares an area with
-    -- any of them and 2 otherwise. Precomputing the candidates' areas makes
-    -- that an O(1) lookup returning identical values, instead of an
-    -- O(#candidates) scan on every improved relaxation - which is what made
-    -- a name search with many matches cost seconds.
-    -- false is the key for a nil area, so two rooms that both lack an area
-    -- still compare equal here, as they did inside estimateDistance.
-    local destAreas = {}
-    for _, dUID in ipairs(validDests) do
-        local dArea = rooms[dUID].area
-        destAreas[dArea == nil and false or dArea] = true
-    end
-    local function getHeuristicFunc(roomUID)
-        local r = rooms[roomUID]
-        if not r then return 2 end
-        local area = r.area
-        return destAreas[area == nil and false or area] and 1 or 2
-    end
+    local getHeuristicFunc = altHeuristicFor(validDests)
 
     local matched, path, err = findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
     return matched, path, err
@@ -964,15 +1103,11 @@ local function findNearestInArea(startUID, destArea, playerLevel)
         return rooms[roomUID] and rooms[roomUID].area == destArea
     end
 
-    -- Create the heuristic function for A*. Every room of destArea yields the
-    -- same estimate, so the minimum over them is 1 when this room is in
-    -- destArea too and 2 otherwise. That is an O(1) test returning identical
-    -- values, instead of rescanning the area's rooms (up to thousands) on
-    -- every improved relaxation.
-    local function getHeuristicFunc(roomUID)
-        local r = rooms[roomUID]
-        return (r and r.area == destArea) and 1 or 2
+    local areaGoals = {}
+    for uid, r in pairs(rooms) do
+        if r.area == destArea then areaGoals[#areaGoals + 1] = uid end
     end
+    local getHeuristicFunc = altHeuristicFor(areaGoals)
     
     -- Call the generic pathfinding function
     local targetRoom, path, error = findPathGeneric(startUID, isGoalFunc, getHeuristicFunc, playerLevel)
@@ -2510,6 +2645,8 @@ local function rebuildExitDirIndex()
 end
 
 function loadMapperData()
+    altMapVersion = altMapVersion + 1
+    local tLoad = (utils and utils.timer) and utils.timer() or os.clock()
     local data, err = mapperLoadSerializedFile(mapperdbpath)
     if not data then
         mapperWarnInvalidLoad(err or "primary file unreadable")
@@ -2557,7 +2694,8 @@ function loadMapperData()
     local areaCount = 0
     for _ in pairs(areas) do areaCount = areaCount + 1 end
     
-    rune.echo(string.format("Mapper data loaded from %s", mapperdbpath))
+    local loadSec = ((utils and utils.timer) and utils.timer() or os.clock()) - tLoad
+    rune.echo(string.format("Mapper data loaded from %s in %.3fs", mapperdbpath, loadSec))
     rune.echo(string.format("Loaded %d areas, %d rooms, and %d exits", 
         areaCount, roomCount, exitCount))
     
