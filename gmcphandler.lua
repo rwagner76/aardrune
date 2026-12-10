@@ -22,6 +22,16 @@ rune.hooks.on("gmcp", function(package, data, raw)
     --rune.dbg(package .. " " .. tostring(raw))
 end)
 
+rune.hooks.on("reloaded", function()
+    if rune.state.connected == true then
+       rune.send("protocols gmcp sendchar")
+       rune.send("quest info")
+       rune.send("look")
+    end
+
+end, { priority = 10 })
+
+
 if char == nil then char = {} end
 
 rune.gmcp.on("char.vitals", function(data)

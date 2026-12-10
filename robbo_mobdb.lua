@@ -2029,7 +2029,7 @@ function gquestGo(name, line, wildcards)
     end
     local goIndex = wildcards[2]
     if #gqmobs == 0 then
-        rune.echo("No campaign mobs found, please run 'campaign check' first.")
+        rune.echo("No GQ mobs found, please run 'gq check' first.")
         return
     end
     if wildcards[1]:lower() == "r" then

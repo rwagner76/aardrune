@@ -95,15 +95,15 @@ end
 --- Calculate appropriate layout based on screen dimensions
 -- @param width number - Terminal width in characters
 -- @param height number - Terminal height in characters
-function layout.detectLayout(width, height)
+function layout.detectLayout()
     local newLayout = "desktop"
     
-    if width < 100 then
+    if rune.state.width < 100 then
         newLayout = "mobile"
     end
     
     if newLayout ~= _currentLayout then
-        rune.dbg("layout: Layout changed from '" .. _currentLayout .. "' to '" .. newLayout .. "' (" .. width .. "x" .. height .. ")")
+        rune.dbg("layout: Layout changed from '" .. _currentLayout .. "' to '" .. newLayout .. "' (" .. rune.state.width .. "x" .. rune.state.height .. ")")
         _currentLayout = newLayout
         layout.apply()
     end
@@ -219,9 +219,9 @@ function layout.init()
     
     -- Listen for window resize events
     if rune.hooks then
-        rune.hooks.on("window_size_changed", function(data)
-            if data and data.width and data.height then
-                layout.detectLayout(data.width, data.height)
+        rune.hooks.on("window_size_changed", function()
+            if rune.state.width and rune.state.height then
+                layout.detectLayout()
             end
         end)
     end

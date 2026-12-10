@@ -1,11 +1,5 @@
--- ============================================================================
--- Module: serialize.lua
--- Description: Lua table serialization library (save/load tables as code)
--- Author: Nick Gammon (MUSHclient)
--- Source: http://www.gammon.com.au/forum/?id=4960
--- License: Free to use, modify, and distribute
--- Note: Based on "Programming In Lua" chapter 12.1.2
--- ============================================================================
+
+-- serialize.lua
 
 module (..., package.seeall)
 
