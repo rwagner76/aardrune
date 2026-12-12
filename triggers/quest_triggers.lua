@@ -57,6 +57,6 @@ register_regex("trg_cp_remaining", "You have .+ left to finish this campaign\\."
 register_regex("trg_cp_complete", "CONGRATULATIONS! You have completed your campaign.", "triggerCampaignComplete", 100, nil, false)
 register_regex("trg_cp_need_level", "You will have to level before you can go on another campaign.", "triggerCampaignNeedLevel", 100, nil, false)
 register_regex("trg_cp_available", "You may take a campaign at this level.", "triggerCampaignAvailable", 100, nil, false)
-register_regex("trg_autotick", "--> TICK <-- \\(.+, Qt: (\\d+)\\)", "triggerAutoTick", 100, nil, false)
+register_regex("trg_autotick", "--> TICK <-- \\(.+, Qt: (\\d+)(?:, T: \\d+)?\\)", "triggerAutoTick", 100, nil, false)
 register_regex("trg_quest_remaining", "There (?:are|is) (\\d+) minutes? remaining until you can go on another quest\\.", "triggerAutoTick", 100, nil, false)
 

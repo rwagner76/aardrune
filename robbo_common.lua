@@ -1,4 +1,4 @@
-require("aardrune/serialize")
+serialize = require("aardrune/serialize")
 local layout = require("aardrune/layout")
 layout.init()
 
