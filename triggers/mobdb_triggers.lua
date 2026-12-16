@@ -86,13 +86,25 @@ rune.trigger.regex("^You seem unable to hunt that target for some reason\\.$", f
     hunttrickFound("trg_hunttrick_unable", ctx.line, matches)
 end, {name = "trg_hunttrick_unable", priority = 100})
 
-rune.trigger.regex("^You have now joined Global Quest # \\d+. See 'help gquest' for available commands\\.$", function(matches, ctx)
+rune.trigger.regex("^You have now joined Global Quest # (\\d+)\\. See 'help gquest' for available commands\\.$", function(matches, ctx)
     triggerGQJoin("trg_gq_join", ctx.line, matches)
 end, {name = "trg_gq_join", priority = 100})
 
 rune.trigger.regex("^You have finished this global quest\\.$", function(matches, ctx)
     mobdbTriggerGQDone("trg_gq_end", ctx.line, matches)
 end, {name = "trg_gq_end", priority = 100})
+
+rune.trigger.regex("^You were the first to complete this quest!$", function(matches, ctx)
+    mobdbTriggerGQDone("trg_gq_first_complete", ctx.line, matches)
+end, {name = "trg_gq_first_complete", priority = 100})
+
+rune.trigger.regex("^Global Quest: No active players remaining\\. Global Quest # (\\d+) is now over\\.$", function(matches, ctx)
+    mobdbTriggerGQOver("trg_gq_over", ctx.line, matches)
+end, {name = "trg_gq_over", priority = 100})
+
+rune.trigger.regex("^Global Quest: (\\w+) has completed Global Quest # \\d+\\.$", function(matches, ctx)
+    mobdbTriggerGQCompleted("trg_gq_completed", ctx.line, matches)
+end, {name = "trg_gq_completed", priority = 100})
 
 rune.trigger.regex("^Global Quest: Global quest # \\d+ has been cancelled due to lack of activity\\.$", function(matches, ctx)
     mobdbTriggerGQDone("trg_gq_inactivity_mobdb", ctx.line, matches)

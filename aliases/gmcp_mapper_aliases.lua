@@ -42,7 +42,7 @@ rune.alias.regex("^mapper room (\\d+) delete$", function(matches, ctx)
     aliasMapperRoomDelete("alias_mapper_room_delete", ctx.line, matches)
 end, {name = "alias_mapper_room_delete", priority = 100})
 
-rune.alias.regex("^mapper rooms$", function(matches, ctx)
+rune.alias.regex("^mapper rooms ?(.+)?$", function(matches, ctx)
     aliasMapperZoneRooms("alias_mapper_zone_rooms", ctx.line, matches)
 end, {name = "alias_mapper_zone_rooms", priority = 100})
 

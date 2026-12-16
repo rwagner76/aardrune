@@ -12,7 +12,7 @@ function initializeMovementPlugin()
     equippedportal = rune.store.get("movement_equippedportal")
     if equippedportal == nil then
         equippedportal = "robboamulet"
-        rune.store.set("movement_euippedportal", equippedportal)
+        rune.store.set("movement_equippedportal", equippedportal)
     end
 end
 
@@ -53,7 +53,7 @@ end
 function areaSearchMatch(name,line,wildcards)
     -- Header for area search results
     -- This is called by the trg_areasearch_stg1 trigger
-    rune.trigger.enable("trg_areasearch_stg2",false)
+    rune.trigger.disable("trg_areasearch_stg2")
     local id = wildcards[1]
     local keyword = wildcards[2]
     local fullname = wildcards[3]

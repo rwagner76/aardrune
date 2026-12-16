@@ -75,14 +75,13 @@ pluginIDMap = {
 
 function showTriggers()
    -- Rune stores triggers in a table, but doesn't provide a built-in way to list them. This function lists all triggers and their properties.
-    local t = rune.trigger.list() 
+    local t = rune.trigger.list()
     for i,trigger in ipairs(t) do
         local name = trigger.name or "Unnamed"
-        local action = trigger.action or "No action"
-        local priority = trigger.priority or "No priority"
         local group = trigger.group or "No group"
-        local gag = trigger.gag and "Yes" or "No"
-        rune.echo(string.format("Trigger %d: Name='%s', Pattern='%s', Priority=%s, Group='%s', Gag=%s", i, name, pattern, priority, group, gag))
+        local enabled = trigger.enabled and "Yes" or "No"
+        local source = trigger.source or "Unknown"
+        rune.echo(string.format("Trigger %d: Name='%s', Enabled=%s, Group='%s', Source='%s'", i, name, enabled, group, source))
    end
 end
 
@@ -90,10 +89,10 @@ function showAliases()
     local t = rune.alias.list()
     for i,alias in ipairs(t) do
         local name = alias.name or "Unnamed"
-        local pattern = alias.pattern or "No pattern"
-        local script = alias.script or "No script"
         local group = alias.group or "No group"
-        rune.echo(string.format("Alias %d: Name='%s', Pattern='%s', Script='%s', Group='%s'", i, name, pattern, script, group))
+        local enabled = alias.enabled and "Yes" or "No"
+        local source = alias.source or "Unknown"
+        rune.echo(string.format("Alias %d: Name='%s', Enabled=%s, Group='%s', Source='%s'", i, name, enabled, group, source))
     end
 end
 

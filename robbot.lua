@@ -347,6 +347,7 @@ function robbotCommand(name,line,wildcards)
     if cmd == "drawtarot" then drawTarot(channel,ch) end
     if cmd == "fortune" then execFortune(channel,ch) end
     if cmd == "mdb" then mdbSearch(channel,ch,arg) end
+    if cmd == "rfind" then rfindSearch(channel,ch,arg) end
     if cmd == "goatse" and channel == "spouse" then
         local subject = "To "..arg.." with love, from "..ch
         execSendNote(channel,arg,subject,goatsebody)
@@ -437,6 +438,10 @@ end
 function mdbSearch(channel,ch,searchTerm)
     -- Search the mob database for a term
     if channel ~= nil and ch ~= nil then
+    if searchTerm == "help" then
+        rune.send_raw(channel.." @GMdb flags: @C-name @G| @C-keywords @G| @C-area @G| @C-roomname @G| @C-id @G| @C-level <n|min-max> @G| @C-minlevel @G| @C-maxlevel$C")
+        return
+    end
     local mobdetail = externSearchMobDB(searchTerm)
         if mobdetail then 
             rune.send_raw(channel.." @GResult ".. mobdetail.."$C")
@@ -444,6 +449,54 @@ function mdbSearch(channel,ch,searchTerm)
             rune.send_raw(channel.." No results found for @C[@W"..searchTerm.."@C]$C")
         end
     end
+end
+
+function rfindSearch(channel,ch,searchTerm)
+    -- Search rooms and send up to 10 room IDs grouped by area
+    if channel == nil or ch == nil then return end
+    if searchTerm == "help" then
+        rune.send_raw(channel.." @GRfind flags: @C-name @G| @C-area <area> @G| @C-level <n|min-max> @G| @C<id> @G(show room info)$C")
+        return
+    end
+    if searchTerm:match("^%d+$") then
+        local roomName, area = getRoomSummary(searchTerm)
+        if not roomName then
+            rune.send_raw(channel.." No room found with ID @C"..searchTerm.."$C")
+        else
+            rune.send_raw(channel.." @GRoom @C"..searchTerm.."@G: @C"..roomName.." @G| Area: @C"..area.."$C")
+        end
+        return
+    end
+    local results, err = searchRoomsByArgs(searchTerm)
+    if not results then
+        rune.send_raw(channel.." "..err.."$C")
+        return
+    end
+    if #results == 0 then
+        rune.send_raw(channel.." No rooms found for @C[@W"..searchTerm.."@C]$C")
+        return
+    end
+
+    local limit = 10
+    local groups, order = {}, {}
+    for i, room in ipairs(results) do
+        if i > limit then break end
+        if not groups[room.area] then
+            groups[room.area] = {}
+            table.insert(order, room.area)
+        end
+        local uid = room.uid
+        if string.find(uid,"nomap") then uid = "nomap" end
+        table.insert(groups[room.area], uid)
+    end
+
+    local parts = {}
+    for _, area in ipairs(order) do
+        table.insert(parts, "@C("..area..") @G["..table.concat(groups[area], ", ").."@G]")
+    end
+    local more = #results - limit
+    local suffix = more > 0 and string.format(" @G(+%d more)", more) or ""
+    rune.send_raw(channel.." @GRoom Search: "..table.concat(parts, ", ")..suffix.."$C")
 end
 
 rune.echo("Initializing... shuffling tarot deck...")

@@ -60,6 +60,12 @@ rune.alias.regex("^gq c(h(e(c(k)?)?)?)?$", function(matches, ctx)
     aliasGQCheck("alias_gq_check", ctx.line, matches)
 end, {name = "alias_gq_check"})
 
+rune.alias.exact("gq reset", function()
+    mobdbTriggerGQDone("alias_gq_reset", "", {})
+    if mapperTriggerGQDone then mapperTriggerGQDone("alias_gq_reset", "", {}) end
+    rune.echo("GQ participation state cleared.")
+end)
+
 rune.alias.regex("^ah (.+)$", function(matches, ctx)
     autohuntEnable("alias_auto_hunt_enable", ctx.line, matches)
 end, {name = "alias_auto_hunt_enable"})

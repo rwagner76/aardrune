@@ -10,8 +10,7 @@ local identifyData = {}
 local desiredeq = {}
 local bags = {}
 local keydb = {}
-local settingPotionType = nil
-local settingPotionID = nil
+local potionPending = nil
 local keydbPendingPuts = {}
 local keydbPendingAdds = {}
 local shieldup = rune.store.get("shieldup")
@@ -833,7 +832,8 @@ function aliasEquipmentHelp(name, line, wildcards)
     rune.echo("")
 
     helpSection("Potions / Utility")
-    helpCmd("healpot|manapot|movepot <keyword>",  "Register potion by type using keyword. ")
+    helpCmd("healpot|manapot|movepot <name>",     "Register potion by name; pick its keyword from a list")
+    helpCmd("healpot|manapot|movepot",            "Show currently configured potion (keyword, name)")
     helpCmd("qheal|qmana|qmove>",                 "Quaff configured potion type")
     helpCmd("transport <item_id|keywords>",       "Use a portal from inventory/container")
     rune.echo("")
@@ -1172,20 +1172,6 @@ function triggerInvDataItem(name,line,wildcards)
     end
     if newitem then
         eqdb[item].identified = false
-
-        -- Check if we need to update potion counts
-        local potTypes = {"heal", "mana", "move"}
-        for _, potType in ipairs(potTypes) do
-            local potName = rune.store.get("potion_name_" .. potType)
-            if potName and eqdb[item].name == potName then
-                rune.dbg("Adding a potion of type: " .. potType)
-                local countVar = "potion_count_" .. potType
-                local potions = invSearch("-type Potion -name '"..potName.."'")
-                rune.store.set(countVar, #potions)
-                rune.dbg("Current count of " .. potType .. " potions: " .. #potions)
-                --NotifyPotionCounts()
-            end
-        end    
     end
 
     -- If this is a tracked key, auto-manage keyring placement.
@@ -1222,6 +1208,45 @@ function startEqData(name,line,wildcards)
     invcontainer = nil
 end
 
+local potionKeepPending = {}
+local invRefreshPending = false
+
+function scheduleInvRefresh()
+    if invRefreshPending then return end
+    invRefreshPending = true
+    rune.timer.after(0.5, function(ctx)
+        invRefreshPending = false
+        rune.send_raw("invdata ansi")
+    end)
+end
+
+local function queuePotionKeep(potType)
+    if potionKeepPending[potType] then return end
+    potionKeepPending[potType] = true
+    rune.timer.after(0.5, function(ctx)
+        potionKeepPending[potType] = nil
+        local keyword = rune.store.get("potion_keyword_" .. potType)
+        if keyword then
+            rune.send_raw("keep all.'" .. keyword .. "'")
+        end
+    end)
+end
+
+function updatePotionCounts()
+    for _, potType in ipairs({"heal", "mana", "move"}) do
+        local potName = rune.store.get("potion_name_" .. potType)
+        if potName then
+            local potions = invSearch("-type Potion -name '" .. potName .. "'")
+            local oldCount = tonumber(rune.store.get("potion_count_" .. potType))
+            rune.store.set("potion_count_" .. potType, #potions)
+            if oldCount and #potions > oldCount then
+                queuePotionKeep(potType)
+            end
+        end
+    end
+    if updateStatusWindow then updateStatusWindow() end
+end
+
 function endInvData(name,line,wildcards)
     -- End the inventory data collection
     rune.dbg("Ending inventory data collection")
@@ -1230,6 +1255,7 @@ function endInvData(name,line,wildcards)
     wornDataFresh = true
     refreshEquippedWeaponDamtype()
     saveEQDBToDisk()
+    updatePotionCounts()
     rune.echo("Inventory data collection ended and saved to disk.")
 end
 
@@ -1241,6 +1267,7 @@ function endEqData(name,line,wildcards)
     wornDataFresh = true
     refreshEquippedWeaponDamtype()
     saveEQDBToDisk()
+    updatePotionCounts()
     rune.echo("Inventory data collection ended and saved to disk.")
 end
 
@@ -1257,7 +1284,6 @@ function triggerEndIdentify(name,line,wildcards)
     rune.dbg("Ending identify data collection")
     rune.group.disable("identify")
     rune.trigger.disable("trg_end_identify")
-    writeTabletoNote(identifyData)
 end
 
 function triggerInvMon(name,line,wildcards)
@@ -1303,6 +1329,7 @@ function triggerInvMon(name,line,wildcards)
             end
             eqdb[id] = nil
         end
+        updatePotionCounts()
     elseif action == 4 then
         -- Item added to inventory
         rune.dbg("Item added to inventory: " .. id)
@@ -1310,6 +1337,7 @@ function triggerInvMon(name,line,wildcards)
             eqdb[id] = {}
         end
         eqdb[id].timestamp = os.time()
+        scheduleInvRefresh()
     elseif action == 5 then
         -- Item taken out of container
         rune.dbg("Item taken out of container: " .. id .. " (container: " .. containerid .. ")")
@@ -1347,11 +1375,9 @@ function triggerInvMon(name,line,wildcards)
             local potName = rune.store.get("potion_name_" .. potType)
             if itemName == potName then
                 rune.dbg("Potion of type: " .. potType .. " consumed.")
-                local countVar = "potion_count_" .. potType
-                local currentCount = tonumber(rune.store.get(countVar)) or 0
-                rune.store.set(countVar, currentCount - 1)
-                rune.echo("Current count of " .. potType .. " potions: " .. (currentCount - 1))
-                --NotifyPotionCounts()
+                updatePotionCounts()
+                rune.echo("Current count of " .. potType .. " potions: " .. tostring(rune.store.get("potion_count_" .. potType)))
+                break
             end
         end
 
@@ -1636,7 +1662,7 @@ function triggerIdentifyData(name,line,wildcards)
     if trigger == "keywords" then
         -- Type and level of the item
         identifyData = {}
-        lastIdentifyPart = nil
+        lastIdentifyPart = "keywords"
         identifyData.keywords = wildcards[1]
         rune.trigger.enable("trg_end_identify")
     elseif trigger == "name" then
@@ -1666,6 +1692,9 @@ function triggerIdentifyData(name,line,wildcards)
     elseif trigger == "flags" then
         identifyData.flags = wildcards[1]
         lastIdentifyPart = "flags"
+    elseif trigger == "continued" and lastIdentifyPart == "keywords" then
+        -- Keywords wrap onto continuation lines
+        identifyData.keywords = identifyData.keywords.." "..wildcards[1]
     elseif trigger == "continued" and (lastIdentifyPart == "flags" or lastIdentifyPart == "spells") then
         -- Continued flags data
         identifyData[lastIdentifyPart] = identifyData[lastIdentifyPart]..",".. wildcards[1]
@@ -1711,6 +1740,10 @@ function triggerEndIdentifySection(name,line,wildcards)
             keydbPendingAdds[identifyingItem] = nil
             finalizeKeydbAddFromItem(identifyingItem, true)
         end
+
+        if potionPending and potionPending.itemID == identifyingItem then
+            openPotionKeywordPicker()
+        end
     else
         rune.dbg("No item being identified, ignoring end of section.")
     end
@@ -1724,6 +1757,9 @@ function abortIdentify(name,line,wildcards)
     end
     rune.group.disable("identify")
     rune.trigger.disable("trg_end_identify")
+    if potionPending and potionPending.itemID == identifyingItem then
+        potionPending = nil
+    end
     identifyingItem = nil
     lastIdentifyPart = nil
     identifyData = {}
@@ -2217,55 +2253,75 @@ function aliasQuaffPotion(name,line,wildcards)
     end
 end
 
-function aliasSetPotion(name,line,wildcards)
-    -- Get a sample item by searching inventory
-    local potionType = wildcards[1]
-    local matchingItems = invSearch("-name '"..wildcards[2].."' -type potion")
+local function echoPotionSet(potionType, potionName, keyword)
+    -- Delayed so the message lands after any output it follows
+    rune.timer.after(0.5, function(ctx)
+        rune.echo(acs("@c Set " .. potionType .. " potion to: @w" .. potionName .. "@c (keyword: @w" .. keyword .. "@c)@w"))
+    end)
+end
 
-    if #matchingItems == 0 then
-        rune.echo("No items inventory matching name: " .. wildcards[2])
+function openPotionKeywordPicker()
+    local pending = potionPending
+    if not pending then return end
+    potionPending = nil
+
+    local item = eqdb[pending.itemID]
+    if not item or not item.keywords then
+        rune.echo("No keywords found for potion " .. tostring(pending.itemID) .. ".")
         return
     end
-    -- We'll have to do a two-step process, if we don't know the keywords for the item.
-    settingPotionType = potionType
-    settingPotionID = matchingItems[1]
-    if eqdb[settingPotionID] and eqdb[settingPotionID].keywords then
-        -- We have the keywords, so we can set it directly
-        rune.store.set("potion_keyword_"..settingPotionType, eqdb[settingPotionID].keywords)
-        rune.store.set("potion_name_"..settingPotionType, eqdb[settingPotionID].name)
-        rune.echo("Set potion type '" .. potionType .. "' to keywords: " .. eqdb[settingPotionID].keywords)
+
+    local items = {}
+    for word in item.keywords:gmatch("%S+") do
+        table.insert(items, word)
+    end
+
+    rune.ui.picker.show({
+        title = "Keyword for " .. pending.potionType .. " potion: " .. item.name,
+        items = items,
+        on_select = function(value)
+            rune.store.set("potion_keyword_" .. pending.potionType, value)
+            rune.store.set("potion_name_" .. pending.potionType, item.name)
+            echoPotionSet(pending.potionType, item.name, value)
+        end,
+    })
+end
+
+function aliasSetPotion(name,line,wildcards)
+    local potionType = wildcards[1]
+    local nameQuery = wildcards[2]:match("^%s*(.-)%s*$")
+    if nameQuery == "" then
+        rune.echo(acs("@cUsage: @w" .. potionType .. "pot <name>@w"))
+        return
+    end
+
+    local matchingItems = invSearch("-name '"..nameQuery.."' -type potion")
+    if #matchingItems == 0 then
+        rune.echo("No items inventory matching name: " .. nameQuery)
+        return
+    end
+
+    local itemID = matchingItems[1]
+    local item = eqdb[itemID]
+    potionPending = {potionType = potionType, itemID = itemID}
+    if item.identified and item.keywords then
+        openPotionKeywordPicker()
     else
-        -- We need to identify the item first
-        rune.echo("Identifying potion: " .. eqdb[settingPotionID].name .. "...")
-        rune.timer.after(1,function(ctx)
-           setPotionKeywords()
-        end)
-        rune.send_raw("id " .. settingPotionID)
+        rune.group.enable("identify")
+        rune.send_raw("id " .. itemID)
     end
 end
 
-function setPotionKeywords()
-    -- This function is called after identifying the potion
-    if not settingPotionID or not settingPotionType then
-        rune.echo("No potion set for keywords.")
+function aliasShowPotion(name,line,wildcards)
+    local potionType = wildcards[1]
+    local potionKey = rune.store.get("potion_keyword_"..potionType)
+    local potionName = rune.store.get("potion_name_"..potionType)
+    if not potionKey or not potionName then
+        rune.echo(acs("@cNo " .. potionType .. " potion registered. Set it using @w" .. potionType .. "pot <name>@w"))
         return
     end
-    if not eqdb[settingPotionID].keywords then
-        rune.echo("Potion ID keywords for " .. settingPotionID .. " not found in eqdb.")
-        return
-    end
-    
-    if not settingPotionID or not settingPotionType or not eqdb[settingPotionID].keywords then
-        rune.echo("Failed to grab potion keywords.")
-        return
-    end
-
-    rune.store.set("potion_keyword_"..settingPotionType, eqdb[settingPotionID].keywords)
-    rune.store.set("potion_name_"..settingPotionType, eqdb[settingPotionID].name)
-    rune.echo("Set potion type '" .. settingPotionType .. "' to keywords: " .. eqdb[settingPotionID].keywords)
-    
-    settingPotionType = nil
-    settingPotionID = nil
+    rune.echo(acs("@cCurrent " .. potionType .. " potion: @w" .. potionName .. "@w"))
+    rune.echo(acs("@c  Keyword: @w" .. potionKey .. "@w"))
 end
 
 function NotifyPotionCounts()

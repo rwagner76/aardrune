@@ -52,7 +52,7 @@ rune.gmcp.on("room.info", function(data)
        mobdbAddKeywords = '' -- Reset the keywords for mobdbAdd
        mobdbAddIndex = 0 -- Reset the index for mobdbAdd
        priorRoom = roomInfoNum
-       rune.trigger.disable("alias_mobadd_select") -- Disable the mobdbAdd select trigger
+       rune.alias.disable("alias_mobadd_select") -- Disable the mobdbAdd select alias
     end
 end)
 
@@ -823,6 +823,11 @@ function externSearchMobDB(searchStr)
         local locStr = table.concat(locations, ", ")
         if #locations > 3 then
             locStr = locations[1].."," .. locations[2] .. "..." -- Truncate if too long
+        elseif #locations == 1 then
+            local roomName = getRoomDetails(locations[1])
+            if roomName then
+                locStr = locations[1] .. " (" .. roomName .. ")"
+            end
         end
 
         return string.format("@G[@C%d/%d@G] Name: @C%s@w | @GArea: @C%s @w| @GRooms: @C%s@w",externalMDBIndex ,#externalMDBResults, mob.names[1], mob.area, locStr)
@@ -1843,15 +1848,34 @@ function hunttrickFound(name, line, wildcards)
     rune.send("where " .. tostring(hunttrickCounter)..".".. hunttrickTarget)
 end
 
+local gqNumber = tonumber(rune.store.get("gq_number"))
+
 function triggerGQJoin(name, line, wildcards)
+    gqNumber = tonumber(wildcards[1])
+    rune.store.set("gq_number", tostring(gqNumber))
     gqmobs = {}
     setActivity("gq", true)
 end
 
 function mobdbTriggerGQDone(name, line, wildcards)
+    gqNumber = nil
+    rune.store.set("gq_number", "")
     gqmobs = {}
     setActivity("gq", false)
     rune.pane.clear("gqmobs")
+end
+
+function mobdbTriggerGQOver(name, line, wildcards)
+    local endedNumber = tonumber(wildcards[1])
+    if gqNumber == nil or endedNumber == gqNumber then
+        mobdbTriggerGQDone(name, line, wildcards)
+    end
+end
+
+function mobdbTriggerGQCompleted(name, line, wildcards)
+    if wildcards[1] == char.base.name then
+        mobdbTriggerGQDone(name, line, wildcards)
+    end
 end
 
 -- Scan functions

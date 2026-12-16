@@ -39,6 +39,10 @@ rune.alias.regex("^q(heal|mana|move)$", function(matches, ctx)
     aliasQuaffPotion("alias_quaff_potion", ctx.line, matches)
 end, {name = "alias_quaff_potion", priority = 100})
 
+rune.alias.regex("^(heal|mana|move)pot$", function(matches, ctx)
+    aliasShowPotion("alias_show_potion", ctx.line, matches)
+end, {name = "alias_show_potion", priority = 100})
+
 rune.alias.regex("^(heal|mana|move)pot (.+)$", function(matches, ctx)
     aliasSetPotion("alias_set_potion", ctx.line, matches)
 end, {name = "alias_set_potion", priority = 100})

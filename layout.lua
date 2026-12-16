@@ -200,7 +200,6 @@ function layout.apply()
     end
     
     rune.ui.layout(config)
-    rune.ui.regions.show("toprow")
     
     rune.dbg("layout: Applied " .. _currentLayout .. " layout")
 end

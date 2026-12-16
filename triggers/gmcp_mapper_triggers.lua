@@ -3,12 +3,24 @@ rune.trigger.regex("^You entered: where (.+)", function(matches, ctx)
 end, {name = "trg_entered_where", priority = 100})
 
 rune.trigger.regex("^You have now joined Global Quest # \\d+. See 'help gquest' for available commands\\.$", function(matches, ctx)
-    return triggerGQJoin("trg_gq_join_mapper", ctx.line, matches)
+    return mapperTriggerGQJoin("trg_gq_join_mapper", ctx.line, matches)
 end, {name = "trg_gq_join_mapper", priority = 100})
 
 rune.trigger.regex("^You have finished this global quest\\.$", function(matches, ctx)
     return mapperTriggerGQDone("trg_gq_end_mapper", ctx.line, matches)
 end, {name = "trg_gq_end_mapper", priority = 100})
+
+rune.trigger.regex("^You were the first to complete this quest!$", function(matches, ctx)
+    return mapperTriggerGQDone("trg_gq_first_complete_mapper", ctx.line, matches)
+end, {name = "trg_gq_first_complete_mapper", priority = 100})
+
+rune.trigger.regex("^Global Quest: No active players remaining\\. Global Quest # \\d+ is now over\\.$", function(matches, ctx)
+    return mapperTriggerGQDone("trg_gq_over_mapper", ctx.line, matches)
+end, {name = "trg_gq_over_mapper", priority = 100})
+
+rune.trigger.regex("^Global Quest: (\\w+) has completed Global Quest # \\d+\\.$", function(matches, ctx)
+    return mapperTriggerGQCompleted("trg_gq_completed_mapper", ctx.line, matches)
+end, {name = "trg_gq_completed_mapper", priority = 100})
 
 rune.trigger.regex("^Global Quest: Global quest # \\d+ has been cancelled due to lack of activity\\.$", function(matches, ctx)
     return mapperTriggerGQDone("trg_gq_inactivity_mapper", ctx.line, matches)

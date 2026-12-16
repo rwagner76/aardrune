@@ -51,7 +51,7 @@ local roomnotes = {}
 local areanotes = {}
 local initialized = false
 local defaultPortal = nil
-local GQinProgress = false -- Global Quest in progress
+local GQinProgress = rune.store.get("mapper_gq_inprogress") == "true" -- Global Quest in progress
 local gowhereRoomIDs = {}
 local gowhereRoomSet = {} -- uid -> true (for O(1) membership checks)
 local cbor = require "aardrune/cbor"
@@ -257,9 +257,10 @@ function aliasMapperHelp(name, line, wildcards)
     helpCmd("ri [id]",                  "Show info for current room (or room by id)")
     helpCmd("mapper roominfo [id]",     "(long form)")
     helpCmd("mapper thisroom [id]",     "(long form)")
-    helpCmd("mapper find <query>",      "Search for rooms by name")
+    helpCmd("mapper find <query>",      "Search for rooms by name (-name, -area, -level <n|min-max> optional)")
+    helpCmd("rfind <id>",               "Show name and area of a room ID")
     helpCmd("rfind <query>",            "(short form)")
-    helpCmd("mapper rooms",             "List all rooms in the current zone, sorted by room ID")
+    helpCmd("mapper rooms [area]",      "List rooms in the current zone or given area (keyword or name), sorted by room ID")
     helpCmd("mapper room <id> delete",  "Delete room and all exits to/from that room")
     helpCmd("roomnote <text>",          "Add/update a note on the current room")
     ColourNote("","","")
@@ -1167,18 +1168,118 @@ local function searchRoomsByName(roomName,area)
     return results
 end
 
+local function parseRoomFindArgs(args)
+    local criteria = {}
+    if not (args:find("^%-") or args:find(" %-")) then
+        criteria.name = args
+        return criteria
+    end
+    local pos = 1
+    while true do
+        local s, e, flag = args:find("%-(%a+)%s+", pos)
+        if not s then break end
+        if s > 1 and not args:sub(s - 1, s - 1):match("%s") then
+            pos = s + 1
+        else
+            local valueStart = e + 1
+            local value
+            local quote = args:sub(valueStart, valueStart):match("['\"]")
+            if quote then
+                local close = args:find(quote, valueStart + 1, true)
+                value = args:sub(valueStart + 1, (close or #args + 1) - 1)
+                pos = (close or #args) + 1
+            else
+                local nextSpace = args:find("%s", valueStart)
+                value = args:sub(valueStart, (nextSpace or #args + 1) - 1)
+                pos = nextSpace or #args + 1
+            end
+            criteria[flag:lower()] = value
+        end
+    end
+    return criteria
+end
+
+function searchRoomsByArgs(args)
+    -- Returns a sorted list of {uid, name, area} matches, or nil and an error message
+    local criteria = parseRoomFindArgs(args or "")
+    if not next(criteria) then
+        return nil, "Usage: rfind <name> or rfind -name <name> -area <area> -level <n|min-max>"
+    end
+
+    local areaUID
+    if criteria.area then
+        local search = criteria.area
+        areaUID = areas[search] and search or findAreaExact(search) or findFirstMatchingArea(search)
+        if not areaUID then
+            return nil, "No area found matching: " .. search
+        end
+    end
+
+    local levelMin, levelMax
+    if criteria.level then
+        local lo, hi = criteria.level:match("^(%d+)%-(%d+)$")
+        if lo then
+            levelMin, levelMax = tonumber(lo), tonumber(hi)
+        elseif tonumber(criteria.level) then
+            levelMin = tonumber(criteria.level)
+            levelMax = levelMin
+        else
+            return nil, "Invalid level: " .. criteria.level
+        end
+    end
+
+    local needle = criteria.name and criteria.name:lower()
+    local results = {}
+    for uid, r in pairs(rooms) do
+        if type(r) == "table" then
+            local match = true
+            if needle and not (r.name or ""):lower():find(needle, 1, true) then match = false end
+            if areaUID and r.area ~= areaUID then match = false end
+            if levelMin and match then
+                local a = areas[r.area] or {}
+                local aMin = tonumber(a.levelMin) or 1
+                local aMax = tonumber(a.levelMax) or 291
+                if not (aMin <= levelMax and aMax >= levelMin) then match = false end
+            end
+            if match then
+                table.insert(results, {uid = tostring(uid), name = r.name or "Unknown", area = r.area or "Unknown"})
+            end
+        end
+    end
+
+    table.sort(results, function(a, b)
+        return a.area:lower() < b.area:lower()
+    end)
+    return results
+end
+
+function getRoomSummary(uid)
+    -- Return the name and area keyword of a room by ID, or nil if unknown
+    local r = rooms[tostring(uid)]
+    if type(r) ~= "table" then return nil end
+    return r.name or "Unknown", r.area or "Unknown"
+end
+
 function aliasMapperFindRoom(name, line, wildcards)
-    -- Alias to find a room by name
-    local roomName = wildcards[2]
-    if roomName == "" then
-        rune.echo("Please provide a room name to search for.")
+    -- Alias to find rooms by name, with optional -name, -area and -level filters
+    if wildcards[2]:match("^%d+$") then
+        local roomName, area = getRoomSummary(wildcards[2])
+        if not roomName then
+            rune.echo("No room found with ID " .. wildcards[2] .. ".")
+        else
+            rune.echo(string.format("Room %s: %s | Area: %s", wildcards[2], roomName, area))
+        end
         return
     end
-    local results = searchRoomsByName(roomName)
+    local results, err = searchRoomsByArgs(wildcards[2])
+    if not results then
+        rune.echo(err)
+        return
+    end
 
-        -- Display results as a fixed-width table with header row, up to 30 results
+        -- Display results as a fixed-width table with header row
     if #results == 0 then
-        rune.echo("No rooms found matching '" .. roomName .. "' in area '" .. (area or "all") .. "'.")
+        rune.echo("No rooms found matching your search.")
     else
         local header = string.format("%-10s %-55s %-15s", "ID", "Room Name", "Area")
         rune.echo(header)
@@ -1208,7 +1309,7 @@ local function findAllMatchingRooms(searchstr, area, currentRoomUID)
     return results
 end
 
-local function findFirstMatchingArea(searchstr)
+function findFirstMatchingArea(searchstr)
     rune.dbg("Searching for first matching area with search string: " .. searchstr or "")
     -- Find the first area where the name contains the search string (not case-sensitive)
     -- It will attempt to match the UID (keyword) first.
@@ -1798,13 +1899,21 @@ end
 
 
 --- Global Quest (GQ) handling
-function triggerGQJoin(name, line, wildcards)
+function mapperTriggerGQJoin(name, line, wildcards)
     -- Trigger for joining a global quest
     GQinProgress = true
+    rune.store.set("mapper_gq_inprogress", "true")
 end
 
 function mapperTriggerGQDone(name, line, wildcards)
     GQinProgress = false
+    rune.store.set("mapper_gq_inprogress", "false")
+end
+
+function mapperTriggerGQCompleted(name, line, wildcards)
+    if wildcards[1] == char.base.name then
+        mapperTriggerGQDone(name, line, wildcards)
+    end
 end
 
 function getRoomDetails(roomUID)
@@ -2410,7 +2519,17 @@ function aliasMapperRoomDelete(name, line, wildcards)
 end
 
 function aliasMapperZoneRooms(name, line, wildcards)
-    local currentArea = room.info.zone
+    local currentArea = wildcards[1]
+    if currentArea and currentArea ~= "" then
+        local search = currentArea:gsub("^%s+", ""):gsub("%s+$", "")
+        currentArea = areas[search] and search or findAreaExact(search) or findFirstMatchingArea(search)
+        if not currentArea then
+            rune.echo("No area found matching: " .. search)
+            return
+        end
+    else
+        currentArea = room.info.zone
+    end
     if not currentArea or currentArea == "" then
         rune.echo("Error: Could not determine your current area")
         return
